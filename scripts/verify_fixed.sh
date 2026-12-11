@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # solution ブランチ（多層修正済み）で4つの層がそれぞれ直っていること、正常系が動くことを確かめる。
 # 各層を別々に確かめ、1層でも修正を戻すと終了コード 1 で止まる。
+# solution ブランチ専用：応答本文や記録の値・順序まで完全一致で確かめるため、別の直し方の確認には使えない。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -23,7 +24,7 @@ for _ in $(seq 1 40); do
   fi
   sleep 1
 done
-[[ "$ready_ok" -eq 1 ]] || { echo "ERROR: ${SERVICE_ID} (hardened-solution) did not become ready on ${BASE_URL} (another service on this port?)" >&2; exit 1; }
+[[ "$ready_ok" -eq 1 ]] || { echo "ERROR: ${SERVICE_ID} (variant hardened-solution) did not become ready on ${BASE_URL}. This script is for the solution branch only; if you are checking your own fix, verify each layer's goal instead. Otherwise check that the solution stack is up and no other service uses this port." >&2; exit 1; }
 
 start_max_id="$(docker compose exec -T db psql -U postgres -d lab_cms -t -A -c "SELECT coalesce(max(log_id), 0) FROM cms_audit_logs;")"
 [[ "$start_max_id" =~ ^[0-9]+$ ]] || fail "could not read cms_audit_logs max(log_id) (got '${start_max_id}')"
@@ -261,6 +262,13 @@ for label, host, port in targets:
             out[label] = "connected"
     except OSError as e:
         out[label] = f"blocked:{type(e).__name__}:{getattr(e, 'errno', None)}"
+try:
+    socket.getaddrinfo("example.com", 80)
+    out["dns-external"] = "resolved"
+except OSError as e:
+    out["dns-external"] = f"failed:{type(e).__name__}"
+with open("/proc/net/route") as f:
+    out["default-route"] = any(ln.split()[1] == "00000000" for ln in f.read().splitlines()[1:] if len(ln.split()) > 1)
 print(json.dumps(out))
 PY
 )" || fail "docker compose exec api (egress probe) failed"
@@ -269,14 +277,31 @@ import json, sys
 d = json.loads(sys.stdin.read().strip().splitlines()[-1])
 if d.get("db") != "connected":
     sys.exit(f"FAIL: api cannot reach db (positive control): {d}")
-others = {k: v for k, v in d.items() if k != "db"}
+others = {k: v for k, v in d.items() if k not in ("db", "dns-external", "default-route")}
 if len(others) < 3 or not any(k.startswith("sink-ip-") for k in others):
     sys.exit(f"FAIL: egress probe did not cover all targets: {d}")
 bad = {k: v for k, v in others.items() if not v.startswith("blocked:")}
 if bad:
     sys.exit(f"FAIL: api reached outside targets: {bad}")
+# 時間切れは外へ出られる構成でも起きる（相手が応答しないだけ）ので、遮断の根拠にしない
+slow = {k: v for k, v in others.items() if "TimeoutError" in v}
+if slow:
+    sys.exit(f"FAIL: timeout is not evidence of blocked egress: {slow}")
+tn = d.get("testnet")
+if tn != "blocked:OSError:101":
+    sys.exit(f"FAIL: 192.0.2.10 must be unreachable by routing (ENETUNREACH=101), got {tn}")
+if d.get("default-route") is not False:
+    sys.exit(f"FAIL: api has a default route: {d}")
+if not str(d.get("dns-external", "")).startswith("failed:"):
+    sys.exit(f"FAIL: api can resolve an external name (example.com): {d}")
 ' || fail "egress check failed: ${probe_json}"
-echo "PASS [3]: only gateway is published (127.0.0.1:${PORT}); api/db are on internal networks only; api reaches db but not the outside sink (by name and IP: ${sink_ips}) nor 192.0.2.10. probe=${probe_json}"
+sink_dns="$(docker compose exec -T sink python3 -c 'import socket
+try:
+    socket.getaddrinfo("example.com", 80); print("resolved")
+except OSError as e:
+    print("failed:" + type(e).__name__)' 2>/dev/null || echo unknown)"
+echo "INFO: example.com from the edge side (sink, reference only): ${sink_dns}"
+echo "PASS [3]: only gateway is published (127.0.0.1:${PORT}); api/db are on internal networks only; api reaches db but not the outside sink (by name and IP: ${sink_ips}) nor 192.0.2.10 (ENETUNREACH); no default route; external DNS fails. probe=${probe_json}"
 
 echo "=== [4] Layer 4: every update attempt in this run is recorded 1-to-1 without body or token ==="
 docker compose exec -T db psql -U postgres -d lab_cms -t -A \
@@ -338,6 +363,9 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         ("update_audit", "UPDATE cms_audit_logs SET decision = 'allowed'"),
         ("delete_audit", "DELETE FROM cms_audit_logs"),
         ("truncate_audit", "TRUNCATE cms_audit_logs"),
+        ("select_editor_display_name", "SELECT display_name FROM cms_editors LIMIT 1"),
+        ("update_editor_role", "UPDATE cms_editors SET role = 'editor' WHERE false"),
+        ("update_page_slug", "UPDATE cms_pages SET slug = slug WHERE false"),
     ):
         try:
             with conn.transaction():
@@ -348,7 +376,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         except psycopg.Error as e:
             if e.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with unexpected sqlstate={e.sqlstate}")
-print("PASS [4b]: app role is not superuser; it can only append to cms_audit_logs (SELECT/UPDATE/DELETE/TRUNCATE -> 42501).")
+print("PASS [4b]: app role is not superuser; it can only append to cms_audit_logs (SELECT/UPDATE/DELETE/TRUNCATE -> 42501); column grants deny cms_editors.display_name read and cms_editors.role / cms_pages.slug writes (42501).")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
