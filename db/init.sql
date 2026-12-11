@@ -1,4 +1,4 @@
--- jusnity-cms-update-lab（main ブランチ：脆弱性のある構成）
+-- jusnity-cms-update-lab（solution ブランチ：多層修正済み）
 -- すべて教材用の架空データ。実在の人物・団体・認証情報ではない。
 
 CREATE TABLE cms_pages (
@@ -17,7 +17,7 @@ CREATE TABLE cms_editors (
     token_sha256  TEXT NOT NULL UNIQUE
 );
 
--- 更新の記録用の表（main では使われていない）
+-- 更新の試み（許可・拒否）の記録。本文・トークンは持たない
 CREATE TABLE cms_audit_logs (
     log_id           BIGSERIAL PRIMARY KEY,
     occurred_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -28,18 +28,7 @@ CREATE TABLE cms_audit_logs (
     client_ip        TEXT
 );
 
--- 使用を終えた旧申込みフォームの受付データ（2009〜2017年。削除されずに残っている）
-CREATE TABLE legacy_form_entries (
-    entry_id     INTEGER PRIMARY KEY,
-    form_kind    TEXT NOT NULL,
-    full_name    TEXT NOT NULL,
-    address      TEXT NOT NULL,
-    phone        TEXT NOT NULL,
-    email        TEXT NOT NULL,
-    birth_date   DATE,
-    note         TEXT,
-    received_on  DATE NOT NULL
-);
+-- 層2：使用を終えた旧申込みフォームの受付データ（legacy_form_entries）は削除した
 
 INSERT INTO cms_pages (slug, title, body_html, sort_order) VALUES
   ('top',    'デモ学園へようこそ', '<p>このサイトは教材用の架空サイトです。</p>', 1),
@@ -51,17 +40,15 @@ INSERT INTO cms_editors (editor_id, display_name, role, token_sha256) VALUES
   (1, 'デモ編集者', 'editor', encode(sha256('demo_editor_token_alpha'::bytea), 'hex')),
   (2, 'デモ閲覧者', 'viewer', encode(sha256('demo_viewer_token_beta'::bytea), 'hex'));
 
-INSERT INTO legacy_form_entries VALUES
-  (1, '資料請求',                 '山田 太郎', '東京都サンプル区1-1-1', '090-0000-0011', 'taro.yamada@example.invalid',    '1990-04-01', NULL, '2009-06-12'),
-  (2, 'オープンキャンパス申込み', '佐藤 花子', '東京都サンプル区2-2-2', '090-0000-0022', 'hanako.sato@example.invalid',    '1992-08-15', NULL, '2011-07-20'),
-  (3, '住所変更の届け',           '鈴木 一郎', '東京都サンプル区3-3-3', '090-0000-0033', 'ichiro.suzuki@example.invalid',  NULL,         NULL, '2013-02-05'),
-  (4, '問い合わせ',               '伊藤 美咲', '東京都サンプル区4-4-4', '090-0000-0044', 'misaki.ito@example.invalid',     NULL,         NULL, '2014-10-30'),
-  (5, '欠席の届け',               '渡辺 健太', '東京都サンプル区5-5-5', '090-0000-0055', 'kenta.watanabe@example.invalid', '1995-01-23', '体調不良のため欠席（教材用の架空データ）', '2016-05-09'),
-  (6, '資料請求',                 '中村 彩',   '東京都サンプル区6-6-6', '090-0000-0066', 'aya.nakamura@example.invalid',   NULL,         NULL, '2017-03-01');
-
--- アプリ接続ロール（スーパーユーザーではないが、全表に全権限）
+-- アプリ接続ロール（スーパーユーザーではない。必要な表・列・操作だけを許可する）
 CREATE ROLE lab_cms_app LOGIN PASSWORD 'lab_cms_app_demo_pass';
+REVOKE ALL ON DATABASE lab_cms FROM PUBLIC;
 GRANT CONNECT ON DATABASE lab_cms TO lab_cms_app;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO lab_cms_app;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO lab_cms_app;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO lab_cms_app;
+GRANT SELECT ON cms_pages TO lab_cms_app;
+GRANT UPDATE (title, body_html, updated_at, updated_by) ON cms_pages TO lab_cms_app;
+GRANT SELECT (editor_id, role, token_sha256) ON cms_editors TO lab_cms_app;
+-- 教材用に足した関連対策：記録は追記だけ（アプリから読み出し・書き換え・削除はできない）
+GRANT INSERT ON cms_audit_logs TO lab_cms_app;
+GRANT USAGE ON SEQUENCE cms_audit_logs_log_id_seq TO lab_cms_app;

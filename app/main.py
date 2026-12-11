@@ -1,19 +1,16 @@
-"""jusnity-cms-update-lab（main ブランチ：脆弱性のある構成）
+"""jusnity-cms-update-lab（solution ブランチ：多層修正済み）
 
 教材用に創作した小さな CMS。公開ページの表示と、ページ更新の仕組み
 （JSON API とフォームの2つの入口）を持つ。実在のシステムの再現ではない。
 
-この構成に意図的に残している問題:
-  1. 更新の入口のログイン要否を環境変数 CMS_REQUIRE_LOGIN で切り替えられ、
-     docker-compose.yml で "false"（ログイン不要）の設定のままになっている。
-  2. 使用を終えた古いプログラム（旧申込みフォームの書き出し /legacy/form-export）と
-     古い申込みデータ（DB の legacy_form_entries）が残ったままになっている。
-  3. 更新の操作が cms_audit_logs に記録されない（表はあるが使っていない）。
+修正点:
+  1. 更新の入口は設定にかかわらず常にログイン必須（ログイン要否を切り替える設定を廃止）。
+  2. 使用を終えた旧申込みフォームの書き出しプログラムを削除（DB の旧データも init.sql から削除）。
+  3. （docker-compose.yml）api と db は外へ出られない内部ネットワークだけにつなぐ。
+  4. 更新の試みを許可・拒否の両方とも cms_audit_logs に記録する（本文・トークンは記録しない）。
 """
-import csv
 import hashlib
 import html
-import io
 import json
 import os
 import re
@@ -21,19 +18,19 @@ import urllib.parse
 
 import psycopg
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-cms-update-lab"
-VARIANT = "vulnerable-main"
-
-# 設定の残り：既定はログイン必須だが、環境変数で外せる作りになっている
-REQUIRE_LOGIN = os.environ.get("CMS_REQUIRE_LOGIN", "true").strip().lower() == "true"
+VARIANT = "hardened-solution"
 
 SLUG_RE = re.compile(r"^[a-z0-9-]{1,40}$")
 MAX_BODY = 64 * 1024
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+UNAUTHENTICATED = {"detail": "authentication_required"}
+FORBIDDEN = {"detail": "editor_role_required"}
 
 
 def db():
@@ -51,6 +48,24 @@ def render_page(title: str, body_html: str) -> str:
     )
 
 
+def client_ip(request: Request):
+    ip = request.headers.get("x-real-ip") or (request.client.host if request.client else "")
+    return ip[:64] or None
+
+
+def audit_target(slug: str) -> str:
+    # パスの値は利用者が決めるので、記録する前に長さと文字を制限する
+    return slug if SLUG_RE.match(slug) else "invalid-slug"
+
+
+def write_audit(conn, actor, action: str, slug: str, decision: str, request: Request):
+    conn.execute(
+        "INSERT INTO cms_audit_logs (actor_editor_id, action, target_slug, decision, client_ip) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (actor, action, audit_target(slug), decision, client_ip(request)),
+    )
+
+
 def lookup_editor(request: Request):
     auth = request.headers.get("authorization", "")
     scheme, _, token = auth.partition(" ")
@@ -64,26 +79,38 @@ def lookup_editor(request: Request):
         ).fetchone()
 
 
-def check_update_permission(request: Request):
-    """更新してよいかを確かめる。問題なければ None を返す。"""
-    if not REQUIRE_LOGIN:
-        # ログイン不要の設定のまま：誰が送っても更新できる
-        return None
+def authorize_update(request: Request, action: str, slug: str):
+    """常にログインと editor の役割を確かめる。拒否したら記録して応答を返す。"""
     who = lookup_editor(request)
     if who is None:
-        return JSONResponse({"detail": "authentication_required"}, status_code=401)
+        with db() as conn:
+            write_audit(conn, None, action, slug, "denied_unauthenticated", request)
+        return None, JSONResponse(UNAUTHENTICATED, status_code=401)
     if who[1] != "editor":
-        return JSONResponse({"detail": "editor_role_required"}, status_code=403)
-    return None
+        with db() as conn:
+            write_audit(conn, who[0], action, slug, "denied_forbidden", request)
+        return None, JSONResponse(FORBIDDEN, status_code=403)
+    return who[0], None
 
 
-def apply_update(slug: str, title: str, body_html: str):
+def reject(editor_id, action, slug, decision, request, status, detail):
     with db() as conn:
+        write_audit(conn, editor_id, action, slug, decision, request)
+    return JSONResponse({"detail": detail}, status_code=status)
+
+
+def apply_update(editor_id: int, action: str, slug: str, title: str, body_html: str, request: Request):
+    # 更新と記録を1つのトランザクションにする（記録できなければ更新もしない）
+    with psycopg.connect(DATABASE_URL) as conn:
         cur = conn.execute(
-            "UPDATE cms_pages SET title = %s, body_html = %s, updated_at = now() WHERE slug = %s",
-            (title, body_html, slug),
+            "UPDATE cms_pages SET title = %s, body_html = %s, updated_at = now(), updated_by = %s WHERE slug = %s",
+            (title, body_html, editor_id, slug),
         )
-        return cur.rowcount
+        if cur.rowcount != 1:
+            conn.rollback()
+            return False
+        write_audit(conn, editor_id, action, slug, "allowed", request)
+    return True
 
 
 def validate_fields(title, body_html):
@@ -135,34 +162,36 @@ def get_page_json(slug: str):
     return {"slug": row[0], "title": row[1], "body_html": row[2], "updated_at": row[3].isoformat()}
 
 
-# 更新の入口1：JSON API
+# 更新の入口1：JSON API（常にログイン必須）
 @app.put("/cms/api/pages/{slug}")
 async def update_page_api(slug: str, request: Request):
-    denied = check_update_permission(request)
+    action = "page_update_api"
+    editor_id, denied = authorize_update(request, action, slug)
     if denied is not None:
         return denied
     if not SLUG_RE.match(slug):
-        return JSONResponse({"detail": "not_found"}, status_code=404)
+        return reject(editor_id, action, slug, "rejected_not_found", request, 404, "not_found")
     raw = await request.body()
     try:
         data = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_BODY * 2 else None
     except (UnicodeDecodeError, json.JSONDecodeError):
         data = None
     if not isinstance(data, dict) or not validate_fields(data.get("title"), data.get("body_html")):
-        return JSONResponse({"detail": "invalid_body"}, status_code=422)
-    if apply_update(slug, data["title"], data["body_html"]) != 1:
-        return JSONResponse({"detail": "not_found"}, status_code=404)
+        return reject(editor_id, action, slug, "rejected_invalid_body", request, 422, "invalid_body")
+    if not apply_update(editor_id, action, slug, data["title"], data["body_html"], request):
+        return reject(editor_id, action, slug, "rejected_not_found", request, 404, "not_found")
     return {"slug": slug, "updated": True}
 
 
-# 更新の入口2：旧編集画面のフォーム送信（application/x-www-form-urlencoded）
+# 更新の入口2：旧編集画面のフォーム送信（常にログイン必須）
 @app.post("/cms/edit/{slug}")
 async def update_page_form(slug: str, request: Request):
-    denied = check_update_permission(request)
+    action = "page_update_form"
+    editor_id, denied = authorize_update(request, action, slug)
     if denied is not None:
         return denied
     if not SLUG_RE.match(slug):
-        return JSONResponse({"detail": "not_found"}, status_code=404)
+        return reject(editor_id, action, slug, "rejected_not_found", request, 404, "not_found")
     raw = await request.body()
     try:
         form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True) if len(raw) <= MAX_BODY * 4 else {}
@@ -171,23 +200,7 @@ async def update_page_form(slug: str, request: Request):
     title = (form.get("title") or [None])[0]
     body_html = (form.get("body_html") or [None])[0]
     if not validate_fields(title, body_html):
-        return JSONResponse({"detail": "invalid_body"}, status_code=422)
-    if apply_update(slug, title, body_html) != 1:
-        return JSONResponse({"detail": "not_found"}, status_code=404)
+        return reject(editor_id, action, slug, "rejected_invalid_body", request, 422, "invalid_body")
+    if not apply_update(editor_id, action, slug, title, body_html, request):
+        return reject(editor_id, action, slug, "rejected_not_found", request, 404, "not_found")
     return {"slug": slug, "updated": True}
-
-
-# 使用を終えた古いプログラム：旧申込みフォームの受付データを CSV で書き出す（2017年で使用終了のまま残置）
-@app.get("/legacy/form-export")
-def legacy_form_export():
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT entry_id, form_kind, full_name, address, phone, email, birth_date, note, received_on "
-            "FROM legacy_form_entries ORDER BY entry_id"
-        ).fetchall()
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["entry_id", "form_kind", "full_name", "address", "phone", "email", "birth_date", "note", "received_on"])
-    for r in rows:
-        w.writerow(["" if v is None else str(v) for v in r])
-    return PlainTextResponse(buf.getvalue(), media_type="text/csv; charset=utf-8")

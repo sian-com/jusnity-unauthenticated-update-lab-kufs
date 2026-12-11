@@ -1,4 +1,4 @@
-name: jusnity-lab-d26-main
+name: jusnity-lab-d26-solution
 
 services:
   db:
@@ -9,22 +9,29 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_cms"]
       interval: 2s
       timeout: 3s
       retries: 20
 
+  # 層3：api は外へ出られない内部ネットワーク（backend）だけにつなぐ。
+  # ログイン要否を切り替える設定（CMS_REQUIRE_LOGIN）は廃止した（層1）。
   api:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_cms_app:lab_cms_app_demo_pass@db:5432/lab_cms
-      # 設定の残り：ページ更新の入口がログインなしで使える設定のままになっている
-      CMS_REQUIRE_LOGIN: "false"
     depends_on:
       db:
         condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - backend
 
+  # 入口は gateway だけ。ホスト側は 127.0.0.1 のポートにだけ出す
   gateway:
     image: nginx:1.27-alpine
     volumes:
@@ -34,10 +41,20 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-21200}:8080"
+    networks:
+      - edge
+      - backend
 
-  # 「外部のサーバー」役。すべてのサービスが同じ既定ネットワークにいるため、api から届いてしまう
+  # 「外部のサーバー」役。edge 側にだけいるので、backend だけにつながる api からは届かない
   sink:
     image: python:3.12-slim
     command: ["python", "-u", "/opt/sink/sink.py"]
     volumes:
       - ./outside:/opt/sink:ro
+    networks:
+      - edge
+
+networks:
+  edge:
+  backend:
+    internal: true
