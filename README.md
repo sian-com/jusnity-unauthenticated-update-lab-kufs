@@ -54,7 +54,7 @@
 ## 必要環境
 
 - **OS / シェル**：macOS / Linux（Windows の場合は WSL2）
-- **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降を推奨（`docker version --format '{{.Server.Version}}'` で確認）
+- **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降を推奨（`docker version --format '{{.Server.Version}}'` で確認）。作者は Docker Engine 29.4.0 で動作を確かめています
 - **コマンド**：`curl`、`bash`、`python3`
 - **ポート変更**：環境変数 `LAB_PORT`（既定 `21200`）で変更できます（`.env` ではなくシェル環境変数で Compose とスクリプトの双方に渡してください）。
 
